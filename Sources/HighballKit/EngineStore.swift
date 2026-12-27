@@ -467,33 +467,32 @@ public struct EngineStore: Sendable {
         if let range = DownloadResume.rangeHeaders(partialBytes: have, etag: etag) {
             for (k, v) in range { request.setValue(v, forHTTPHeaderField: k) }
         }
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse else { throw HighballError.invalid("no HTTP response for \(url.absoluteString)") }
-        let decision = DownloadResume.decide(status: http.statusCode, partialBytes: have)
-        switch decision {
-        case .failed: throw HighballError.invalid("HTTP \(http.statusCode) for \(url.absoluteString)")
-        case .restart: try? fm.removeItem(at: partial)
-        case .append: break
-        }
-        if let newTag = http.value(forHTTPHeaderField: "ETag") { try? newTag.write(to: etagFile, atomically: true, encoding: .utf8) }
-        if !fm.fileExists(atPath: partial.path) { fm.createFile(atPath: partial.path, contents: nil) }
-        let handle = try FileHandle(forWritingTo: partial)
-        defer { try? handle.close() }
-        try handle.seekToEnd()
-        var written = decision == .append ? have : 0
-        // A chunked response reports -1; then the caller's manifest size drives the bar.
-        let total: Int64 = http.expectedContentLength < 0 ? 0 : (decision == .append ? have + http.expectedContentLength : http.expectedContentLength)
-        var buffer = Data(); buffer.reserveCapacity(1 << 20)
-        var lastReported: Int64 = written
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 1 << 20 {
-                try handle.write(contentsOf: buffer); written += Int64(buffer.count); buffer.removeAll(keepingCapacity: true)
-                if written - lastReported >= 2_000_000 { lastReported = written; onProgress(written, total) }
+        let (finished, finish) = AsyncThrowingStream<Void, Error>.makeStream()
+        let receiver = DownloadReceiver(finish: finish, onProgress: onProgress) { response in
+            guard let http = response as? HTTPURLResponse else { throw HighballError.invalid("no HTTP response for \(url.absoluteString)") }
+            let decision = DownloadResume.decide(status: http.statusCode, partialBytes: have)
+            switch decision {
+            case .failed: throw HighballError.invalid("HTTP \(http.statusCode) for \(url.absoluteString)")
+            case .restart: try? fm.removeItem(at: partial)
+            case .append: break
             }
+            if let newTag = http.value(forHTTPHeaderField: "ETag") { try? newTag.write(to: etagFile, atomically: true, encoding: .utf8) }
+            if !fm.fileExists(atPath: partial.path) { fm.createFile(atPath: partial.path, contents: nil) }
+            let handle = try FileHandle(forWritingTo: partial)
+            try handle.seekToEnd()
+            // A chunked response reports -1; then the caller's manifest size drives the bar.
+            let total: Int64 = http.expectedContentLength < 0 ? 0 : (decision == .append ? have + http.expectedContentLength : http.expectedContentLength)
+            return (handle, decision == .append ? have : 0, total)
         }
-        if !buffer.isEmpty { try handle.write(contentsOf: buffer); written += Int64(buffer.count) }
-        onProgress(written, total)
+        let task = session.dataTask(with: request)
+        task.delegate = receiver
+        try await withTaskCancellationHandler {
+            task.resume()
+            // Waited for in a task of its own, which a cancel does not end early: the receiver has
+            // written its last byte by the time this returns.
+            try await Task { for try await _ in finished {} }.value
+        } onCancel: { task.cancel() }
+        onProgress(receiver.written, receiver.total)
     }
 
     /// Non-nil, with the reason, when placing a directory at `dest` would take over a directory
@@ -817,5 +816,58 @@ public struct InstalledEngine: Sendable {
                        .replacingOccurrences(of: "${renderers}", with: renderersDir.path)
         }
         return env
+    }
+}
+
+/// Writes a response to disk in the chunks URLSession hands over; going byte by byte cost about
+/// 3 s of CPU for a 270 MB engine. Each chunk is written before the callback returns, so a slow
+/// disk holds the transfer back instead of filling memory. URLSession makes these calls one at a
+/// time, and `fetch` reads the counts only after the last one.
+private final class DownloadReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    typealias Open = (URLResponse) throws -> (handle: FileHandle, written: Int64, total: Int64)
+    private let finish: AsyncThrowingStream<Void, Error>.Continuation
+    private let onProgress: (Int64, Int64) -> Void
+    private let open: Open
+    private var handle: FileHandle?
+    private var failure: Error?
+    private var lastReported: Int64 = 0
+    private(set) var written: Int64 = 0
+    private(set) var total: Int64 = 0
+
+    /// `open` checks the response and returns the file to append to, or throws to refuse it.
+    init(finish: AsyncThrowingStream<Void, Error>.Continuation, onProgress: @escaping (Int64, Int64) -> Void, open: @escaping Open) {
+        self.finish = finish
+        self.onProgress = onProgress
+        self.open = open
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        do {
+            (handle, written, total) = try open(response)
+            lastReported = written
+            completionHandler(.allow)
+        } catch {
+            failure = error
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failure == nil else { return }
+        do {
+            try handle?.write(contentsOf: data)
+        } catch {
+            failure = error
+            dataTask.cancel()
+            return
+        }
+        written += Int64(data.count)
+        if written - lastReported >= 2_000_000 { lastReported = written; onProgress(written, total) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        try? handle?.close()
+        finish.finish(throwing: failure ?? error)
     }
 }
