@@ -416,8 +416,8 @@ public struct EngineStore: Sendable {
                 break
             } catch {
                 // A stop from the user is not a transient network failure: no retry, the
-                // partial file stays for the next attempt.
-                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled { throw error }
+                // partial file stays for the next attempt, and callers see a cancel, not a URLError.
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled { throw CancellationError() }
                 lastError = error
                 if attempt < 3 { try? await Task.sleep(for: .seconds([2, 5][attempt - 1])) }
                 try Task.checkCancellation()   // a Stop during the backoff must not start another attempt

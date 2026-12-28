@@ -115,7 +115,7 @@ final class EngineDownloadTests: XCTestCase {
         let cancelled = Date()
         download.cancel()
         let error = await error { _ = try await download.value }
-        XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled, "\(String(describing: error))")
+        XCTAssertTrue(error is CancellationError, "\(String(describing: error))")
         XCTAssertLessThan(Date().timeIntervalSince(cancelled), 1)
         let kept = try partialInDownloads()
         XCTAssertGreaterThanOrEqual(kept.count, 2_000_000)
@@ -123,6 +123,46 @@ final class EngineDownloadTests: XCTestCase {
         try await Task.sleep(for: .seconds(2.5))   // past the first retry's backoff
         XCTAssertEqual(server.requests, 1)
         XCTAssertEqual(try partialInDownloads(), kept, "nothing is written after the cancel")
+    }
+
+    /// The GOG tools come through GOGStore.ensure, legendary the same way: a Stop reaches the app as a
+    /// cancel, never as a network error, and nothing is put in place.
+    func testCancelWhileAStoreToolDownloads() async throws {
+        let server = try LocalServer { [body] _, _, send in
+            send(head(200, length: body.count)); send(body.prefix(3_000_000)); Thread.sleep(forTimeInterval: 4)
+        }
+        let started = expectation(description: "bytes arrived")
+        started.assertForOverFulfill = false
+        let store = GOGStore(paths: HighballPaths(home: dir)), component = component(server), binary = dir.appending(path: "tools/gogdl")
+        let work = Task { try await store.ensure(component, name: "gogdl", at: binary) { _, _, _ in started.fulfill() } }
+        await fulfillment(of: [started], timeout: 10)
+        work.cancel()
+        let error = await error { _ = try await work.value }
+        XCTAssertTrue(error is CancellationError, "\(String(describing: error))")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: binary.path))
+    }
+
+    func testCancelWhileARecipesInstallerDownloads() async throws {
+        let server = try LocalServer { [body] _, _, send in
+            send(head(200, length: body.count)); send(body.prefix(3_000_000)); Thread.sleep(forTimeInterval: 4)
+        }
+        let paths = HighballPaths(home: dir), component = component(server)
+        let manifest = try EngineManifest.load(from: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "spike/engine-manifest.json"))
+        let bottle = Bottle(url: dir.appending(path: "bottle"), settings: BottleSettings(name: "t", engineID: manifest.id))
+        let recipe = Recipe(id: "tool", kind: .tweak, title: "Tool", requires: nil, renderer: nil,
+                            steps: [.installer(url: component.url, sha256: component.sha256, arguments: [], label: "tool", slow: nil, okExitCodes: nil)],
+                            knownIssues: [], lastVerified: nil)
+        let work = Task {
+            var runner = RecipeRunner(paths: paths, engine: InstalledEngine(manifest: manifest, root: paths.engines.appending(path: manifest.id)), bottle: bottle)
+            return try await runner.apply(recipe)
+        }
+        let arrived = { try FileManager.default.contentsOfDirectory(at: paths.downloads, includingPropertiesForKeys: nil).contains { try Data(contentsOf: $0).count >= 2_000_000 } }
+        for _ in 0..<500 where (try? arrived()) != true { try await Task.sleep(for: .milliseconds(20)) }
+        work.cancel()
+        let error = await error { _ = try await work.value }
+        XCTAssertTrue(error is CancellationError, "\(String(describing: error))")
     }
 
     func testCancelledBeforeItStarts() async throws {
