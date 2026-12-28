@@ -5609,7 +5609,8 @@ final class AppState {
             appendLog("\(game.title): comet is running for achievements and stats")
             return process
         } catch {
-            appendLog("\(game.title): comet could not start (\(error.localizedDescription)); playing without achievements")
+            // A Stop during its download ends the launch, so there is no playing without it to announce.
+            if !Task.isCancelled { appendLog("\(game.title): comet could not start (\(error.localizedDescription)); playing without achievements") }
             comet.stop(nil)
             return nil
         }
